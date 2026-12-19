@@ -3,15 +3,42 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import time
 from urllib.parse import urlsplit
 
 import feedparser
 
 from ..models import ResearchItem, SourceStatus
 from ..normalize import classify, clean_text
-from .base import get_json, session
+from .base import session
 
 GDELT = "https://api.gdeltproject.org/api/v2/doc/doc"
+GDELT_MIN_INTERVAL = 5.0
+_GDELT_LOCK = threading.Lock()
+_GDELT_HTTP = session()
+_gdelt_last_request = 0.0
+
+
+def _gdelt_json(params: dict, timeout: int = 30) -> dict:
+    """Serialize GDELT calls and retry its strict shared-IP rate limit."""
+    global _gdelt_last_request
+    with _GDELT_LOCK:
+        for attempt in range(3):
+            elapsed = time.monotonic() - _gdelt_last_request
+            if elapsed < GDELT_MIN_INTERVAL:
+                time.sleep(GDELT_MIN_INTERVAL - elapsed)
+            response = _GDELT_HTTP.get(GDELT, params=params, timeout=timeout)
+            _gdelt_last_request = time.monotonic()
+            if response.status_code != 429 and response.status_code < 500:
+                response.raise_for_status()
+                return response.json()
+            if attempt == 2:
+                response.raise_for_status()
+            retry_after = response.headers.get("Retry-After", "").strip()
+            delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 5 * (2 ** attempt)
+            time.sleep(max(delay, GDELT_MIN_INTERVAL))
+        raise RuntimeError("GDELT retry loop exited unexpectedly")
 
 
 def _feed_date(entry: dict) -> str:
@@ -66,8 +93,7 @@ def collect_rss(source: dict, section: str, topic_config: dict) -> tuple[list[Re
 def collect_gdelt(source: dict, section: str, days: int, topic_config: dict) -> tuple[list[ResearchItem], dict]:
     topic_terms = '(health OR medical OR disease OR outbreak OR hospital OR vaccine OR "artificial intelligence")'
     query = f"domainis:{source['domain']} {source.get('query', topic_terms)}"
-    payload = get_json(
-        GDELT,
+    payload = _gdelt_json(
         {
             "query": query,
             "mode": "artlist",
@@ -76,7 +102,7 @@ def collect_gdelt(source: dict, section: str, days: int, topic_config: dict) -> 
             "timespan": f"{max(1, days)}d",
             "sort": "datedesc",
         },
-        timeout=12,
+        timeout=30,
     )
     kind = "news" if section == "news" else "agency"
     items = []
