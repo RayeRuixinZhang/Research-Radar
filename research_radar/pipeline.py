@@ -27,13 +27,17 @@ def _since(days: int) -> str:
     return (date.today() - timedelta(days=days)).isoformat()
 
 
-def _previous_natural_week(timezone_name: str) -> tuple[date, date]:
+def _local_today(timezone_name: str) -> date:
     timezone_name = timezone_name or "Asia/Shanghai"
     try:
         zone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError:
         zone = timezone(timedelta(hours=8)) if timezone_name == "Asia/Shanghai" else timezone.utc
-    today = datetime.now(zone).date()
+    return datetime.now(zone).date()
+
+
+def _previous_natural_week(timezone_name: str) -> tuple[date, date]:
+    today = _local_today(timezone_name)
     this_monday = today - timedelta(days=today.weekday())
     return this_monday - timedelta(days=7), this_monday - timedelta(days=1)
 
@@ -173,15 +177,16 @@ class Pipeline:
 
         range_start = week_start if days == 7 else date.today() - timedelta(days=days)
         range_end = week_end if days == 7 else date.today()
+        fallback_end = _local_today(timezone_name) if days == 7 else range_end
         all_news = _dedupe(news)
         all_agencies = _dedupe(agencies)
         news = [item for item in _within(all_news, range_start, range_end) if item.url]
         agencies = [item for item in _within(all_agencies, range_start, range_end) if item.url]
         if not news and any(status.status == "success" for status in news_statuses):
             for fallback_days in (14, 30):
-                fallback_start = week_end - timedelta(days=fallback_days - 1)
+                fallback_start = fallback_end - timedelta(days=fallback_days - 1)
                 news = [
-                    item for item in _within(all_news, fallback_start, week_end)
+                    item for item in _within(all_news, fallback_start, fallback_end)
                     if item.url
                 ]
                 if news:
@@ -189,14 +194,14 @@ class Pipeline:
                         item.provenance["news_window_days"] = fallback_days
                     statuses.append(SourceStatus(
                         "layered-fallback", "news", "degraded", len(news),
-                        f"上一自然周无结果；时间范围明确扩展为截至{week_end.isoformat()}的最近{fallback_days}天",
+                        f"上一自然周无结果；补充展示截至{fallback_end.isoformat()}的最近{fallback_days}天",
                     ))
                     break
         if not agencies and any(status.status == "success" for status in agency_statuses):
             for fallback_days in (14, 30):
-                fallback_start = week_end - timedelta(days=fallback_days - 1)
+                fallback_start = fallback_end - timedelta(days=fallback_days - 1)
                 agencies = [
-                    item for item in _within(all_agencies, fallback_start, week_end)
+                    item for item in _within(all_agencies, fallback_start, fallback_end)
                     if item.url
                 ]
                 if agencies:
@@ -204,7 +209,7 @@ class Pipeline:
                         item.provenance["agency_window_days"] = fallback_days
                     statuses.append(SourceStatus(
                         "layered-fallback", "agencies", "degraded", len(agencies),
-                        f"上一自然周无结果；时间范围明确扩展为截至{week_end.isoformat()}的最近{fallback_days}天",
+                        f"上一自然周无结果；补充展示截至{fallback_end.isoformat()}的最近{fallback_days}天",
                     ))
                     break
         self.storage.upsert_items([*papers, *news, *agencies])
@@ -227,14 +232,17 @@ class Pipeline:
         week_start, week_end = _previous_natural_week(
             settings.get("project", {}).get("timezone", "Asia/Shanghai")
         )
+        fallback_end = _local_today(
+            settings.get("project", {}).get("timezone", "Asia/Shanghai")
+        )
         weekly_news = _within(self.storage.load_items("news"), week_start, week_end)
         if not weekly_news:
-            candidates = self.storage.load_items("news", (week_end - timedelta(days=29)).isoformat())
+            candidates = self.storage.load_items("news", (fallback_end - timedelta(days=29)).isoformat())
             weekly_news = [item for item in candidates if item.provenance.get("news_window_days")]
         news = select_news(weekly_news, settings, self.config.sources.get("news", []))
         weekly_agencies = _within(self.storage.load_items("agency"), week_start, week_end)
         if not weekly_agencies:
-            candidates = self.storage.load_items("agency", (week_end - timedelta(days=29)).isoformat())
+            candidates = self.storage.load_items("agency", (fallback_end - timedelta(days=29)).isoformat())
             weekly_agencies = [item for item in candidates if item.provenance.get("agency_window_days")]
         agencies = weekly_agencies[: settings["limits"]["agencies"]]
         journals = select_journal_papers(
