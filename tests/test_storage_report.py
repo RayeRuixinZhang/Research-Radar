@@ -3,7 +3,7 @@ from pathlib import Path
 
 from research_radar.models import ResearchItem, SourceStatus
 from research_radar.reporting import _agency_empty_message, build_markdown, write_report
-from research_radar.pipeline import _previous_natural_week
+from research_radar.pipeline import _local_today, _previous_natural_week
 from research_radar.storage import Storage
 
 
@@ -31,6 +31,10 @@ def test_previous_natural_week_and_agency_failure_message():
     assert (end - start).days == 6
     message = _agency_empty_message([SourceStatus("who", "agencies", "failed", 0, "timeout")])
     assert "数据源暂时无法访问" in message
+
+
+def test_local_today_uses_configured_timezone():
+    assert _local_today("Asia/Shanghai") >= _local_today("UTC")
 
 
 def test_golden_report_and_manifest(tmp_path: Path):
