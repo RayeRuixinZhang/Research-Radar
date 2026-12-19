@@ -29,5 +29,39 @@ def test_gdelt_retries_429_and_honors_retry_after(monkeypatch):
     monkeypatch.setattr(feeds, "GDELT_MIN_INTERVAL", 0.0)
     monkeypatch.setattr(feeds.time, "sleep", sleeps.append)
     monkeypatch.setattr(feeds, "_gdelt_last_request", 0.0)
+    monkeypatch.setattr(feeds, "_gdelt_unavailable_error", "")
     assert feeds._gdelt_json({"query": "test"}) == {"articles": []}
     assert 7.0 in sleeps
+
+
+def test_gdelt_circuit_breaker_skips_requests_after_persistent_failure(monkeypatch):
+    class Response:
+        status_code = 429
+        headers = {}
+
+        def raise_for_status(self):
+            raise RuntimeError("HTTP 429")
+
+    class HTTP:
+        calls = 0
+
+        def get(self, *_args, **_kwargs):
+            self.calls += 1
+            return Response()
+
+    http = HTTP()
+    monkeypatch.setattr(feeds, "_GDELT_HTTP", http)
+    monkeypatch.setattr(feeds, "GDELT_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(feeds.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(feeds, "_gdelt_last_request", 0.0)
+    monkeypatch.setattr(feeds, "_gdelt_unavailable_error", "")
+    try:
+        feeds._gdelt_json({"query": "first"})
+    except RuntimeError:
+        pass
+    assert http.calls == 3
+    try:
+        feeds._gdelt_json({"query": "second"})
+    except RuntimeError as exc:
+        assert "GDELT unavailable for this run" in str(exc)
+    assert http.calls == 3
