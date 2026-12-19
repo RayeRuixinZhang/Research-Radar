@@ -173,21 +173,31 @@ class Pipeline:
 
         range_start = week_start if days == 7 else date.today() - timedelta(days=days)
         range_end = week_end if days == 7 else date.today()
-        news = [item for item in _within(_dedupe(news), range_start, range_end) if item.url]
-        agencies = [item for item in _within(_dedupe(agencies), range_start, range_end) if item.url]
-        if not agencies and any(status.status == "success" for status in agency_statuses):
-            known_urls = {item.url for item in self.storage.load_items("agency")}
+        all_news = _dedupe(news)
+        all_agencies = _dedupe(agencies)
+        news = [item for item in _within(all_news, range_start, range_end) if item.url]
+        agencies = [item for item in _within(all_agencies, range_start, range_end) if item.url]
+        if not news and any(status.status == "success" for status in news_statuses):
             for fallback_days in (14, 30):
-                expanded, expanded_statuses, expanded_raw = collect_registered_sources(
-                    self.config.sources.get("agencies", []), "agencies", fallback_days, self.config.topics
-                )
-                statuses.extend(expanded_statuses)
-                for source_id, payload in expanded_raw.items():
-                    self._archive(f"agency-{source_id}-fallback-{fallback_days}", payload)
+                fallback_start = week_end - timedelta(days=fallback_days - 1)
+                news = [
+                    item for item in _within(all_news, fallback_start, week_end)
+                    if item.url
+                ]
+                if news:
+                    for item in news:
+                        item.provenance["news_window_days"] = fallback_days
+                    statuses.append(SourceStatus(
+                        "layered-fallback", "news", "degraded", len(news),
+                        f"上一自然周无结果；时间范围明确扩展为截至{week_end.isoformat()}的最近{fallback_days}天",
+                    ))
+                    break
+        if not agencies and any(status.status == "success" for status in agency_statuses):
+            for fallback_days in (14, 30):
                 fallback_start = week_end - timedelta(days=fallback_days - 1)
                 agencies = [
-                    item for item in _within(_dedupe(expanded), fallback_start, week_end)
-                    if item.url and item.url not in known_urls
+                    item for item in _within(all_agencies, fallback_start, week_end)
+                    if item.url
                 ]
                 if agencies:
                     for item in agencies:
@@ -218,6 +228,9 @@ class Pipeline:
             settings.get("project", {}).get("timezone", "Asia/Shanghai")
         )
         weekly_news = _within(self.storage.load_items("news"), week_start, week_end)
+        if not weekly_news:
+            candidates = self.storage.load_items("news", (week_end - timedelta(days=29)).isoformat())
+            weekly_news = [item for item in candidates if item.provenance.get("news_window_days")]
         news = select_news(weekly_news, settings, self.config.sources.get("news", []))
         weekly_agencies = _within(self.storage.load_items("agency"), week_start, week_end)
         if not weekly_agencies:
