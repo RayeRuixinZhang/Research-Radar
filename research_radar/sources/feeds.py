@@ -8,6 +8,7 @@ import time
 from urllib.parse import urlsplit
 
 import feedparser
+import requests
 
 from ..models import ResearchItem, SourceStatus
 from ..normalize import classify, clean_text
@@ -18,22 +19,33 @@ GDELT_MIN_INTERVAL = 5.0
 _GDELT_LOCK = threading.Lock()
 _GDELT_HTTP = session()
 _gdelt_last_request = 0.0
+_gdelt_unavailable_error = ""
 
 
 def _gdelt_json(params: dict, timeout: int = 30) -> dict:
     """Serialize GDELT calls and retry its strict shared-IP rate limit."""
-    global _gdelt_last_request
+    global _gdelt_last_request, _gdelt_unavailable_error
     with _GDELT_LOCK:
+        if _gdelt_unavailable_error:
+            raise RuntimeError(_gdelt_unavailable_error)
         for attempt in range(3):
             elapsed = time.monotonic() - _gdelt_last_request
             if elapsed < GDELT_MIN_INTERVAL:
                 time.sleep(GDELT_MIN_INTERVAL - elapsed)
-            response = _GDELT_HTTP.get(GDELT, params=params, timeout=timeout)
+            try:
+                response = _GDELT_HTTP.get(GDELT, params=params, timeout=timeout)
+            except requests.RequestException as exc:
+                if attempt == 2:
+                    _gdelt_unavailable_error = f"GDELT unavailable for this run: {type(exc).__name__}: {exc}"
+                    raise RuntimeError(_gdelt_unavailable_error) from exc
+                time.sleep(5 * (2 ** attempt))
+                continue
             _gdelt_last_request = time.monotonic()
             if response.status_code != 429 and response.status_code < 500:
                 response.raise_for_status()
                 return response.json()
             if attempt == 2:
+                _gdelt_unavailable_error = f"GDELT unavailable for this run: HTTP {response.status_code}"
                 response.raise_for_status()
             retry_after = response.headers.get("Retry-After", "").strip()
             delay = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else 5 * (2 ** attempt)
