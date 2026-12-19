@@ -88,6 +88,58 @@ def test_deepseek_json_is_rendered_with_traceable_evidence(monkeypatch, tmp_path
     assert "test-key" not in str(result.raw)
 
 
+def test_cross_board_retries_truncated_json_with_compact_prompt(monkeypatch, tmp_path: Path):
+    prompt = tmp_path / "prompts" / "cross_board_analysis_zh.md"
+    prompt.parent.mkdir()
+    prompt.write_text("输出 json。", encoding="utf-8")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    payloads = [
+        {
+            "id": "truncated",
+            "usage": {"completion_tokens": 2400},
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": '{"cross_board_themes":[{"title":"未完成"'},
+            }],
+        },
+        {
+            "id": "complete",
+            "usage": {"completion_tokens": 900},
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": (
+                    '{"cross_board_themes":[{"title":"监测","analysis":"完整结果",'
+                    '"evidence":[]}],"epidemiology_implications":[],"research_questions":[],'
+                    '"candidate_methods":[],"evidence_limitations":[]}'
+                )},
+            }],
+        },
+    ]
+    requests_seen = []
+
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.payload
+
+    def fake_post(_url, **kwargs):
+        requests_seen.append(kwargs["json"])
+        return Response(payloads.pop(0))
+
+    monkeypatch.setattr("research_radar.ai.requests.post", fake_post)
+    result = analyze_cross_board(tmp_path, settings(), [], [], [], [])
+    assert result.metadata["status"] == "success"
+    assert result.metadata["finish_reason"] == "stop"
+    assert len(result.metadata["attempts"]) == 2
+    assert "完整结果" in result.markdown
+    assert "压缩" in requests_seen[1]["messages"][-1]["content"]
+
+
 def test_draft_markers_are_rejected():
     assert _contains_draft_markers(
         {"epidemiology_implications": [{"text": "修正：删除此条"}]}
