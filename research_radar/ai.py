@@ -351,17 +351,57 @@ def analyze_cross_board(
     try:
         response_payload: dict[str, Any] = {}
         parsed: dict[str, Any] = {}
+        attempt_history: list[dict[str, Any]] = []
+        retry_messages = messages
         for attempt in range(2):
             response = requests.post(
                 ai.get("endpoint", "https://api.deepseek.com/chat/completions"),
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
+                json={**request_body, "messages": retry_messages},
                 timeout=int(ai.get("timeout_seconds", 120)),
             )
             response.raise_for_status()
             response_payload = response.json()
-            content = response_payload["choices"][0]["message"]["content"]
-            parsed = _parse_json(content)
+            choice = response_payload["choices"][0]
+            content = choice["message"]["content"]
+            finish_reason = choice.get("finish_reason", "")
+            attempt_history.append(
+                {
+                    "response_id": response_payload.get("id", ""),
+                    "finish_reason": finish_reason,
+                    "usage": response_payload.get("usage", {}),
+                }
+            )
+            try:
+                parsed = _parse_json(content)
+            except (json.JSONDecodeError, ValueError):
+                if attempt == 1:
+                    raise
+                retry_messages = [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一版 JSON 无效或被截断。请显著压缩每条内容，"
+                            "确保五个顶层字段齐全并在输出上限内闭合 JSON；只返回最终 JSON。"
+                        ),
+                    },
+                ]
+                continue
+            if finish_reason == "length":
+                if attempt == 1:
+                    raise ValueError("DeepSeek response was truncated at the output token limit")
+                retry_messages = [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一版达到输出上限。请将每个部分压缩到最关键的2–3条，"
+                            "确保五个顶层字段齐全且 JSON 完整闭合；只返回最终 JSON。"
+                        ),
+                    },
+                ]
+                continue
             if not _contains_draft_markers(parsed):
                 break
             if attempt == 1:
@@ -394,6 +434,8 @@ def analyze_cross_board(
                 "journals": len(journals),
             },
             "usage": response_payload.get("usage", {}),
+            "finish_reason": response_payload.get("choices", [{}])[0].get("finish_reason", ""),
+            "attempts": attempt_history,
         }
         return AIAnalysis(
             markdown,
@@ -412,7 +454,17 @@ def analyze_cross_board(
         )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:300]
+        failure_metadata = {
+            **base_metadata,
+            "status": "failed",
+            "error": error,
+            "response_id": response_payload.get("id", ""),
+            "usage": response_payload.get("usage", {}),
+            "finish_reason": response_payload.get("choices", [{}])[0].get("finish_reason", ""),
+            "attempts": attempt_history,
+        }
         return AIAnalysis(
             f"_本期 DeepSeek 分析生成失败：{error}。板块1–4不受影响。_",
-            {**base_metadata, "status": "failed", "error": error},
+            failure_metadata,
+            {"response": response_payload, "metadata": failure_metadata},
         )
